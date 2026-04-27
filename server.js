@@ -1,5 +1,6 @@
 const WebSocket = require("ws");
 const http = require("http");
+const crypto = require("crypto");
 
 const server = http.createServer((req, res) => {
   res.writeHead(200);
@@ -8,15 +9,44 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocket.Server({ server });
 
-const salas = {};
+// Leer el token secreto desde las variables de entorno (Render)
+const SECRET_TOKEN = process.env.AUTH_TOKEN;
+if (!SECRET_TOKEN) {
+  console.error("❌ ERROR FATAL: La variable de entorno AUTH_TOKEN no está definida.");
+  process.exit(1);
+}
+
+// Función para validar el token en la URL de conexión
+function isValidToken(requestUrl) {
+  try {
+    // Construir una URL completa a partir de la ruta relativa
+    const url = new URL(requestUrl, `http://${server.address().address}`);
+    const token = url.searchParams.get("token");
+    if (!token) return false;
+    // Comparación segura para evitar ataques de timing
+    return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(SECRET_TOKEN));
+  } catch (e) {
+    return false;
+  }
+}
+
+// Estructura para almacenar salas: { roomId: { control: WebSocket, slaves: { slaveId: WebSocket } } }
+const rooms = {};
 
 function log(mensaje) {
   console.log(`[${new Date().toISOString()}] ${mensaje}`);
 }
 
-wss.on("connection", (ws) => {
+wss.on("connection", (ws, req) => {
+  // 🔐 Verificar token antes de cualquier otra cosa
+  if (!isValidToken(req.url)) {
+    log(`⛔ CONEXIÓN BLOQUEADA: Token inválido o faltante.`);
+    ws.close(1008, "Token de autenticación inválido");
+    return;
+  }
+
   ws.id = Math.random().toString(36).substr(2, 9);
-  log(`Nueva conexión: ${ws.id}`);
+  log(`🔓 Conexión autorizada: ${ws.id}`);
 
   ws.on("message", (raw) => {
     let msg;
@@ -24,79 +54,97 @@ wss.on("connection", (ws) => {
     const { type, roomId, slaveId, data } = msg;
 
     switch (type) {
+      // --- ESCLAVO se une a una sala ---
       case "slave-join":
-        if (!salas[roomId]) salas[roomId] = { control: null, esclavos: {} };
-        salas[roomId].esclavos[slaveId] = ws;
+        if (!rooms[roomId]) rooms[roomId] = { control: null, slaves: {} };
+        rooms[roomId].slaves[slaveId] = ws;
         ws.roomId = roomId;
         ws.slaveId = slaveId;
         ws.role = "slave";
         log(`Esclavo [${slaveId}] se unió a sala [${roomId}]`);
-        const ctrl = salas[roomId].control;
+        // Avisar al control si ya está conectado
+        const ctrl = rooms[roomId].control;
         if (ctrl && ctrl.readyState === WebSocket.OPEN) {
           ctrl.send(JSON.stringify({ type: "slave-joined", slaveId }));
         }
         break;
 
+      // --- CONTROL se une a una sala ---
       case "control-join":
-        if (!salas[roomId]) salas[roomId] = { control: null, esclavos: {} };
-        salas[roomId].control = ws;
+        if (!rooms[roomId]) rooms[roomId] = { control: null, slaves: {} };
+        rooms[roomId].control = ws;
         ws.roomId = roomId;
         ws.role = "control";
         log(`Control se unió a sala [${roomId}]`);
-        const esclavosExistentes = Object.keys(salas[roomId].esclavos);
-        ws.send(JSON.stringify({ type: "control-joined", existingSlaves: esclavosExistentes }));
+        const existingSlaves = Object.keys(rooms[roomId].slaves);
+        ws.send(JSON.stringify({ type: "control-joined", existingSlaves }));
         break;
 
+      // --- Señalización WebRTC (offer, answer, ice_candidate) ---
       case "offer":
       case "answer":
-      case "ice_candidate":
-        const sala = salas[roomId];
-        if (!sala) return;
+      case "ice_candidate": {
+        const room = rooms[roomId];
+        if (!room) return;
         if (ws.role === "control") {
-          const esclavo = sala.esclavos[slaveId];
-          if (esclavo && esclavo.readyState === WebSocket.OPEN)
-            esclavo.send(JSON.stringify({ type, data, fromControl: true }));
+          const slave = room.slaves[slaveId];
+          if (slave && slave.readyState === WebSocket.OPEN) {
+            slave.send(JSON.stringify({ type, data, fromControl: true }));
+          }
         } else if (ws.role === "slave") {
-          const control = sala.control;
-          if (control && control.readyState === WebSocket.OPEN)
+          const control = room.control;
+          if (control && control.readyState === WebSocket.OPEN) {
             control.send(JSON.stringify({ type, data, slaveId: ws.slaveId }));
+          }
         }
         break;
+      }
 
-      case "command":
-        const salaCmd = salas[roomId];
-        if (!salaCmd || ws.role !== "control") return;
+      // --- Comando del control hacia esclavo(s) ---
+      case "command": {
+        const roomCmd = rooms[roomId];
+        if (!roomCmd || ws.role !== "control") return;
         if (slaveId) {
-          const esclavo = salaCmd.esclavos[slaveId];
-          if (esclavo && esclavo.readyState === WebSocket.OPEN)
-            esclavo.send(JSON.stringify({ type: "command", data }));
+          const target = roomCmd.slaves[slaveId];
+          if (target && target.readyState === WebSocket.OPEN) {
+            target.send(JSON.stringify({ type: "command", data }));
+          }
         } else {
-          Object.values(salaCmd.esclavos).forEach(esclavo => {
-            if (esclavo.readyState === WebSocket.OPEN)
-              esclavo.send(JSON.stringify({ type: "command", data }));
+          // Broadcast a todos los esclavos de la sala
+          Object.values(roomCmd.slaves).forEach(slave => {
+            if (slave.readyState === WebSocket.OPEN) {
+              slave.send(JSON.stringify({ type: "command", data }));
+            }
           });
         }
         break;
+      }
     }
   });
 
   ws.on("close", () => {
     const { roomId, slaveId, role } = ws;
-    if (!roomId || !salas[roomId]) return;
+    if (!roomId || !rooms[roomId]) return;
     if (role === "slave") {
-      delete salas[roomId].esclavos[slaveId];
-      log(`Esclavo [${slaveId}] salió`);
-      const control = salas[roomId].control;
-      if (control && control.readyState === WebSocket.OPEN)
+      delete rooms[roomId].slaves[slaveId];
+      log(`Esclavo [${slaveId}] salió de sala [${roomId}]`);
+      const control = rooms[roomId].control;
+      if (control && control.readyState === WebSocket.OPEN) {
         control.send(JSON.stringify({ type: "slave-left", slaveId }));
+      }
     } else if (role === "control") {
-      salas[roomId].control = null;
-      log(`Control salió`);
+      rooms[roomId].control = null;
+      log(`Control salió de sala [${roomId}]`);
     }
-    if (!salas[roomId].control && Object.keys(salas[roomId].esclavos).length === 0)
-      delete salas[roomId];
+    // Limpiar sala si quedó vacía
+    if (!rooms[roomId].control && Object.keys(rooms[roomId].slaves).length === 0) {
+      delete rooms[roomId];
+      log(`Sala [${roomId}] eliminada`);
+    }
   });
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => log(`Servidor MultiCam ejecutándose en puerto ${PORT}`));
+server.listen(PORT, () => {
+  log(`Servidor MultiCam ejecutándose en puerto ${PORT}`);
+});
