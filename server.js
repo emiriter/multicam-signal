@@ -1,6 +1,5 @@
 const WebSocket = require("ws");
 const http = require("http");
-const crypto = require("crypto");
 
 const server = http.createServer((req, res) => {
   res.writeHead(200);
@@ -9,44 +8,16 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocket.Server({ server });
 
-// Leer el token secreto desde las variables de entorno (Render)
-const SECRET_TOKEN = process.env.AUTH_TOKEN;
-if (!SECRET_TOKEN) {
-  console.error("❌ ERROR FATAL: La variable de entorno AUTH_TOKEN no está definida.");
-  process.exit(1);
-}
-
-// Función para validar el token en la URL de conexión
-function isValidToken(requestUrl) {
-  try {
-    // Construir una URL completa a partir de la ruta relativa
-    const url = new URL(requestUrl, `http://${server.address().address}`);
-    const token = url.searchParams.get("token");
-    if (!token) return false;
-    // Comparación segura para evitar ataques de timing
-    return crypto.timingSafeEqual(Buffer.from(token), Buffer.from(SECRET_TOKEN));
-  } catch (e) {
-    return false;
-  }
-}
-
-// Estructura para almacenar salas: { roomId: { control: WebSocket, slaves: { slaveId: WebSocket } } }
 const rooms = {};
 
-function log(mensaje) {
-  console.log(`[${new Date().toISOString()}] ${mensaje}`);
+function log(msg) {
+  console.log(`[${new Date().toISOString()}] ${msg}`);
 }
 
 wss.on("connection", (ws, req) => {
-  // 🔐 Verificar token antes de cualquier otra cosa
-  if (!isValidToken(req.url)) {
-    log(`⛔ CONEXIÓN BLOQUEADA: Token inválido o faltante.`);
-    ws.close(1008, "Token de autenticación inválido");
-    return;
-  }
-
+  log(`Nueva conexión aceptada (sin verificación de token)`);
   ws.id = Math.random().toString(36).substr(2, 9);
-  log(`🔓 Conexión autorizada: ${ws.id}`);
+  log(`ID: ${ws.id}`);
 
   ws.on("message", (raw) => {
     let msg;
@@ -54,71 +25,59 @@ wss.on("connection", (ws, req) => {
     const { type, roomId, slaveId, data } = msg;
 
     switch (type) {
-      // --- ESCLAVO se une a una sala ---
       case "slave-join":
         if (!rooms[roomId]) rooms[roomId] = { control: null, slaves: {} };
         rooms[roomId].slaves[slaveId] = ws;
         ws.roomId = roomId;
         ws.slaveId = slaveId;
         ws.role = "slave";
-        log(`Esclavo [${slaveId}] se unió a sala [${roomId}]`);
-        // Avisar al control si ya está conectado
+        log(`Esclavo [${slaveId}] unido a sala [${roomId}]`);
         const ctrl = rooms[roomId].control;
         if (ctrl && ctrl.readyState === WebSocket.OPEN) {
           ctrl.send(JSON.stringify({ type: "slave-joined", slaveId }));
         }
         break;
 
-      // --- CONTROL se une a una sala ---
       case "control-join":
         if (!rooms[roomId]) rooms[roomId] = { control: null, slaves: {} };
         rooms[roomId].control = ws;
         ws.roomId = roomId;
         ws.role = "control";
-        log(`Control se unió a sala [${roomId}]`);
-        const existingSlaves = Object.keys(rooms[roomId].slaves);
-        ws.send(JSON.stringify({ type: "control-joined", existingSlaves }));
+        log(`Control unido a sala [${roomId}]`);
+        const existing = Object.keys(rooms[roomId].slaves);
+        ws.send(JSON.stringify({ type: "control-joined", existingSlaves: existing }));
         break;
 
-      // --- Señalización WebRTC (offer, answer, ice_candidate) ---
       case "offer":
       case "answer":
-      case "ice_candidate": {
+      case "ice_candidate":
         const room = rooms[roomId];
         if (!room) return;
         if (ws.role === "control") {
           const slave = room.slaves[slaveId];
-          if (slave && slave.readyState === WebSocket.OPEN) {
+          if (slave && slave.readyState === WebSocket.OPEN)
             slave.send(JSON.stringify({ type, data, fromControl: true }));
-          }
         } else if (ws.role === "slave") {
           const control = room.control;
-          if (control && control.readyState === WebSocket.OPEN) {
+          if (control && control.readyState === WebSocket.OPEN)
             control.send(JSON.stringify({ type, data, slaveId: ws.slaveId }));
-          }
         }
         break;
-      }
 
-      // --- Comando del control hacia esclavo(s) ---
-      case "command": {
+      case "command":
         const roomCmd = rooms[roomId];
         if (!roomCmd || ws.role !== "control") return;
         if (slaveId) {
           const target = roomCmd.slaves[slaveId];
-          if (target && target.readyState === WebSocket.OPEN) {
+          if (target && target.readyState === WebSocket.OPEN)
             target.send(JSON.stringify({ type: "command", data }));
-          }
         } else {
-          // Broadcast a todos los esclavos de la sala
-          Object.values(roomCmd.slaves).forEach(slave => {
-            if (slave.readyState === WebSocket.OPEN) {
-              slave.send(JSON.stringify({ type: "command", data }));
-            }
+          Object.values(roomCmd.slaves).forEach(s => {
+            if (s.readyState === WebSocket.OPEN)
+              s.send(JSON.stringify({ type: "command", data }));
           });
         }
         break;
-      }
     }
   });
 
@@ -127,16 +86,14 @@ wss.on("connection", (ws, req) => {
     if (!roomId || !rooms[roomId]) return;
     if (role === "slave") {
       delete rooms[roomId].slaves[slaveId];
-      log(`Esclavo [${slaveId}] salió de sala [${roomId}]`);
+      log(`Esclavo [${slaveId}] salió`);
       const control = rooms[roomId].control;
-      if (control && control.readyState === WebSocket.OPEN) {
+      if (control && control.readyState === WebSocket.OPEN)
         control.send(JSON.stringify({ type: "slave-left", slaveId }));
-      }
     } else if (role === "control") {
       rooms[roomId].control = null;
-      log(`Control salió de sala [${roomId}]`);
+      log(`Control salió`);
     }
-    // Limpiar sala si quedó vacía
     if (!rooms[roomId].control && Object.keys(rooms[roomId].slaves).length === 0) {
       delete rooms[roomId];
       log(`Sala [${roomId}] eliminada`);
@@ -145,6 +102,4 @@ wss.on("connection", (ws, req) => {
 });
 
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => {
-  log(`Servidor MultiCam ejecutándose en puerto ${PORT}`);
-});
+server.listen(PORT, () => log(`Servidor MultiCam sin validación ejecutándose en puerto ${PORT}`));
